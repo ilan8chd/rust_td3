@@ -1,5 +1,8 @@
 use clap::Parser;
+use prettytable::{Cell, Row, Table};
 use regex::Regex;
+use serde::Serialize;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -69,8 +72,20 @@ impl LogLevel {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct LogStats {
+    total_entries: usize,
+    by_level: HashMap<String, usize>,
+    top_errors: Vec<ErrorFrequency>,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorFrequency {
+    message: String,
+    count: usize,
+}
+
 fn parse_log_line(line: &str) -> Option<LogEntry> {
-    // Example log format: "2024-01-15 10:30:45 [INFO] Application started"
     let re = Regex::new(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+\[(\w+)\]\s+(.+)$")
         .unwrap();
 
@@ -99,6 +114,90 @@ fn read_logs(path: &Path) -> Result<Vec<LogEntry>, std::io::Error> {
     Ok(entries)
 }
 
+fn analyze_logs(entries: &[LogEntry], top_n: usize) -> LogStats {
+    let mut by_level = HashMap::new();
+    let mut error_messages: HashMap<String, usize> = HashMap::new();
+
+    for entry in entries {
+        let level_name = format!("{:?}", entry.level);
+        *by_level.entry(level_name).or_insert(0) += 1;
+
+        if entry.level == LogLevel::Error {
+            *error_messages.entry(entry.message.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut top_errors: Vec<_> = error_messages
+        .into_iter()
+        .map(|(message, count)| ErrorFrequency { message, count })
+        .collect();
+
+    top_errors.sort_by(|a, b| b.count.cmp(&a.count));
+    top_errors.truncate(top_n);
+
+    LogStats {
+        total_entries: entries.len(),
+        by_level,
+        top_errors,
+    }
+}
+
+fn output_text(stats: &LogStats) {
+    println!("\n📊 Log Analysis Results");
+    println!("========================\n");
+
+    println!("Total entries: {}\n", stats.total_entries);
+
+    println!("Breakdown by level:");
+    let mut table = Table::new();
+    table.add_row(Row::new(vec![
+        Cell::new("Level"),
+        Cell::new("Count"),
+        Cell::new("Percentage"),
+    ]));
+
+    for (level, count) in &stats.by_level {
+        let percentage = (*count as f64 / stats.total_entries as f64) * 100.0;
+        table.add_row(Row::new(vec![
+            Cell::new(level),
+            Cell::new(&count.to_string()),
+            Cell::new(&format!("{:.1}%", percentage)),
+        ]));
+    }
+
+    table.printstd();
+
+    if !stats.top_errors.is_empty() {
+        println!("\nTop errors:");
+        let mut error_table = Table::new();
+        error_table.add_row(Row::new(vec![
+            Cell::new("Error Message"),
+            Cell::new("Occurrences"),
+        ]));
+
+        for error in &stats.top_errors {
+            error_table.add_row(Row::new(vec![
+                Cell::new(&error.message),
+                Cell::new(&error.count.to_string()),
+            ]));
+        }
+
+        error_table.printstd();
+    }
+}
+
+fn output_json(stats: &LogStats) {
+    let json = serde_json::to_string_pretty(stats).unwrap();
+    println!("{}", json);
+}
+
+fn output_csv(stats: &LogStats) {
+    println!("level,count");
+    for (level, count) in &stats.by_level {
+        println!("{},{}", level, count);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -107,21 +206,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Output format: {:?}", cli.format);
     }
 
-    // Check if file exists
     if !cli.input.exists() {
         eprintln!("❌ Error: File '{}' not found", cli.input.display());
         std::process::exit(1);
     }
 
-    // Read and parse logs
     let entries = read_logs(&cli.input)?;
 
-    if cli.verbose {
-        println!("Parsed {} log entries", entries.len());
-    }
-
-    // Apply filters
-    let mut filtered_entries: Vec<_> = entries.into_iter()
+    let filtered_entries: Vec<_> = entries.into_iter()
         .filter(|e| !cli.errors_only || e.level == LogLevel::Error)
         .filter(|e| {
             if let Some(ref search) = cli.search {
@@ -132,23 +224,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
 
-    // Display results
-    println!("\n📊 Log Analysis Results");
-    println!("========================\n");
-    println!("Total entries: {}", filtered_entries.len());
+    let stats = analyze_logs(&filtered_entries, cli.top);
 
-    // Count by level
-    use std::collections::HashMap;
-    let mut level_counts: HashMap<String, usize> = HashMap::new();
-    
-    for entry in &filtered_entries {
-        let level_name = format!("{:?}", entry.level);
-        *level_counts.entry(level_name).or_insert(0) += 1;
-    }
-
-    println!("\nBreakdown by level:");
-    for (level, count) in &level_counts {
-        println!("  {}: {}", level, count);
+    match cli.format {
+        OutputFormat::Text => output_text(&stats),
+        OutputFormat::Json => output_json(&stats),
+        OutputFormat::Csv => output_csv(&stats),
     }
 
     Ok(())
