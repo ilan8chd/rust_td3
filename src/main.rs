@@ -1,11 +1,14 @@
 use clap::Parser;
 use prettytable::{Cell, Row, Table};
+use rayon::prelude::*;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
 
 /// A log analyzer that extracts insights from log files
 #[derive(Parser, Debug)]
@@ -36,6 +39,10 @@ struct Cli {
     /// Search for logs containing specific text
     #[arg(short, long)]
     search: Option<String>,
+
+    /// Force parallel processing regardless of file size
+    #[arg(short, long)]
+    parallel: bool,
 }
 
 #[derive(Debug, Clone, clap::ValueEnum)]
@@ -114,6 +121,22 @@ fn read_logs(path: &Path) -> Result<Vec<LogEntry>, std::io::Error> {
     Ok(entries)
 }
 
+fn read_logs_parallel(path: &Path) -> Result<Vec<LogEntry>, std::io::Error> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+
+    // Read all lines first
+    let lines: Vec<_> = reader.lines().collect::<Result<_, _>>()?;
+
+    // Parse in parallel
+    let entries: Vec<_> = lines
+        .par_iter()
+        .filter_map(|line| parse_log_line(line))
+        .collect();
+
+    Ok(entries)
+}
+
 fn analyze_logs(entries: &[LogEntry], top_n: usize) -> LogStats {
     let mut by_level = HashMap::new();
     let mut error_messages: HashMap<String, usize> = HashMap::new();
@@ -126,6 +149,41 @@ fn analyze_logs(entries: &[LogEntry], top_n: usize) -> LogStats {
             *error_messages.entry(entry.message.clone()).or_insert(0) += 1;
         }
     }
+
+    let mut top_errors: Vec<_> = error_messages
+        .into_iter()
+        .map(|(message, count)| ErrorFrequency { message, count })
+        .collect();
+
+    top_errors.sort_by(|a, b| b.count.cmp(&a.count));
+    top_errors.truncate(top_n);
+
+    LogStats {
+        total_entries: entries.len(),
+        by_level,
+        top_errors,
+    }
+}
+
+fn analyze_logs_parallel(entries: &[LogEntry], top_n: usize) -> LogStats {
+    let by_level = Mutex::new(HashMap::new());
+    let error_messages = Mutex::new(HashMap::new());
+
+    entries.par_iter().for_each(|entry| {
+        let level_name = format!("{:?}", entry.level);
+        *by_level.lock().unwrap()
+            .entry(level_name)
+            .or_insert(0) += 1;
+
+        if entry.level == LogLevel::Error {
+            *error_messages.lock().unwrap()
+                .entry(entry.message.clone())
+                .or_insert(0) += 1;
+        }
+    });
+
+    let by_level = by_level.into_inner().unwrap();
+    let error_messages = error_messages.into_inner().unwrap();
 
     let mut top_errors: Vec<_> = error_messages
         .into_iter()
@@ -211,7 +269,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let entries = read_logs(&cli.input)?;
+    let start = Instant::now();
+
+    // Decide whether to use parallel processing
+    let file_size = std::fs::metadata(&cli.input)?.len();
+    let use_parallel = cli.parallel || file_size > 10_000_000;
+
+    let entries = if use_parallel {
+        if cli.verbose {
+            println!("⚡ Using parallel processing for large file...");
+        }
+        read_logs_parallel(&cli.input)?
+    } else {
+        read_logs(&cli.input)?
+    };
+
+    let parse_time = start.elapsed();
 
     let filtered_entries: Vec<_> = entries.into_iter()
         .filter(|e| !cli.errors_only || e.level == LogLevel::Error)
@@ -224,12 +297,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
 
-    let stats = analyze_logs(&filtered_entries, cli.top);
+    let stats = if use_parallel {
+        analyze_logs_parallel(&filtered_entries, cli.top)
+    } else {
+        analyze_logs(&filtered_entries, cli.top)
+    };
+
+    let total_time = start.elapsed();
 
     match cli.format {
         OutputFormat::Text => output_text(&stats),
         OutputFormat::Json => output_json(&stats),
         OutputFormat::Csv => output_csv(&stats),
+    }
+
+    if cli.verbose {
+        eprintln!("\n⏱️  Performance:");
+        eprintln!("  Parse time: {:?}", parse_time);
+        eprintln!("  Total time: {:?}", total_time);
+        eprintln!("  Entries/sec: {:.0}", filtered_entries.len() as f64 / total_time.as_secs_f64());
     }
 
     Ok(())
